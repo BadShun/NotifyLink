@@ -18,6 +18,7 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.text.Editable;
@@ -43,6 +44,7 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.IOException;
 import java.text.Collator;
@@ -156,6 +158,12 @@ public final class MainActivity extends Activity {
             ScrollView initial = scroll;
             initial.post(() -> initial.scrollTo(0, y));
         }
+        if (state == null) openPairingLink(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        openPairingLink(intent);
     }
 
     @Override public Object onRetainNonConfigurationInstance() {
@@ -496,6 +504,58 @@ public final class MainActivity extends Activity {
         content.addView(hero);
     }
 
+    private void openPairingLink(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        Uri link = intent.getData();
+        if (link == null || !"notifylink".equals(link.getScheme()) || !"pair".equals(link.getHost())) return;
+
+        ConnectionManager.Device device;
+        try {
+            if (!"pair".equals(link.getEncodedAuthority()) || !"".equals(link.getEncodedPath())
+                    || link.getFragment() != null) throw new IllegalArgumentException();
+            String address = pairingParameter(link, "ip");
+            Lan.ipv4(address);
+            int number = parsePort(pairingParameter(link, "port"));
+            String normalized = ConnectionManager.normalizeCode(pairingParameter(link, "code"));
+            if (!ConnectionManager.validCode(normalized)) throw new IllegalArgumentException();
+            device = new ConnectionManager.Device(address, number, normalized, "", true);
+        } catch (IllegalArgumentException e) {
+            Toast.makeText(this, "配对链接无效，请重新扫描电脑端二维码", Toast.LENGTH_LONG).show();
+            return;
+        }
+
+        var current = connection.state();
+        var active = current.device();
+        boolean sameConnection = (current.status() == ConnectionManager.Status.CONNECTING
+                || current.status() == ConnectionManager.Status.CONNECTED) && active != null
+                && device.ip().equals(active.ip()) && device.port() == active.port()
+                && device.code().equals(active.code());
+        ip = device.ip();
+        port = Integer.toString(device.port());
+        code = device.code();
+        selectedPeer = sameConnection ? active.name() : "";
+        remember = sameConnection ? active.remember() : device.remember();
+        if (page == Page.CONNECT) {
+            ipInput.setText(ip);
+            portInput.setText(port);
+            codeInput.setText(code);
+            ipInput.setError(null);
+            portInput.setError(null);
+            codeInput.setError(null);
+            rememberInput.setChecked(remember);
+        } else {
+            open(Page.CONNECT);
+        }
+        if (sameConnection) showConnectionFeedback();
+        else connect(device);
+    }
+
+    private static String pairingParameter(Uri link, String name) {
+        List<String> values = link.getQueryParameters(name);
+        if (values.size() != 1) throw new IllegalArgumentException();
+        return values.get(0);
+    }
+
     private void startConnect() {
         var current = connection.state().device();
         ip = current == null ? "" : current.ip();
@@ -645,8 +705,7 @@ public final class MainActivity extends Activity {
         }
         int number;
         try {
-            number = Integer.parseInt(port);
-            if (number < 1 || number > 65535) throw new NumberFormatException();
+            number = parsePort(port);
         } catch (NumberFormatException e) {
             portInput.setError("端口范围是 1–65535");
             portInput.requestFocus();
@@ -658,11 +717,25 @@ public final class MainActivity extends Activity {
             codeInput.requestFocus();
             return;
         }
+        connect(new ConnectionManager.Device(ip, number, normalized, selectedPeer, remember));
+    }
+
+    private static int parsePort(String value) {
+        int number = Integer.parseInt(value);
+        if (number < 1 || number > 65535) throw new NumberFormatException();
+        return number;
+    }
+
+    private void connect(ConnectionManager.Device device) {
+        connection.connect(device);
+        showConnectionFeedback();
+    }
+
+    private void showConnectionFeedback() {
         hideKeyboard();
         root.requestFocus();
         connectingOnPage = true;
-        connection.connect(new ConnectionManager.Device(ip, number, normalized, selectedPeer, remember));
-        updateFeedback();
+        if (resumed) updateFeedback();
     }
 
     private void updateFeedback() {
