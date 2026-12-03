@@ -33,3 +33,9 @@ NotifyLink 将已选择的 Android 应用的新通知通过 Wi‑Fi 转发到电
 本机已安装 Gradle 9.6.1 时，也可以直接运行 `gradle :app:assembleRelease :app:lintRelease`。
 
 构建产物位于 `app/build/outputs/apk/release/app-release-unsigned.apk`，签名后即可安装或发布。
+
+## QQ 群交流
+
+<img src="docs/qq-group.png" alt="NotifyLink QQ 群 1134203623 入群二维码" width="280">
+
+遇到 Bug 或有希望添加的功能，欢迎加入 NotifyLink QQ 群交流。可搜索群号 **1134203623**，也可用 QQ 扫描上方二维码加群。
