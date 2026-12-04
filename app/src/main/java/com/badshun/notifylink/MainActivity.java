@@ -518,7 +518,7 @@ public final class MainActivity extends Activity {
             int number = parsePort(pairingParameter(link, "port"));
             String normalized = ConnectionManager.normalizeCode(pairingParameter(link, "code"));
             if (!ConnectionManager.validCode(normalized)) throw new IllegalArgumentException();
-            device = new ConnectionManager.Device(address, number, normalized, "", true);
+            device = ConnectionManager.Device.wifi(address, number, normalized, "", true);
         } catch (IllegalArgumentException e) {
             Toast.makeText(this, "配对链接无效，请重新扫描电脑端二维码", Toast.LENGTH_LONG).show();
             return;
@@ -717,7 +717,7 @@ public final class MainActivity extends Activity {
             codeInput.requestFocus();
             return;
         }
-        connect(new ConnectionManager.Device(ip, number, normalized, selectedPeer, remember));
+        connect(ConnectionManager.Device.wifi(ip, number, normalized, selectedPeer, remember));
     }
 
     private static int parsePort(String value) {

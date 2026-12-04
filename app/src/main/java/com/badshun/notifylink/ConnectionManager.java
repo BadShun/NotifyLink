@@ -40,8 +40,20 @@ import javax.net.ssl.X509TrustManager;
 
 final class ConnectionManager {
     enum Status { IDLE, CONNECTING, CONNECTED, FAILED, OFFLINE }
-    record Device(String ip, int port, String code, String name, boolean remember) {
-        String address() { return ip + ":" + port; }
+    record Device(String transport, String ip, int port, String code, String name, boolean remember) {
+        static final String WIFI = "wifi";
+        static final String BLE = "ble";
+
+        static Device wifi(String ip, int port, String code, String name, boolean remember) {
+            return new Device(WIFI, ip, port, code, name, remember);
+        }
+
+        static Device ble(String code, String name, boolean remember) {
+            return new Device(BLE, "", 0, code, name, remember);
+        }
+
+        boolean isBle() { return BLE.equals(transport); }
+        String address() { return isBle() ? "蓝牙直连" : ip + ":" + port; }
         String label() { return name.isEmpty() ? address() : name; }
     }
     record State(Status status, Device device, String detail) {}
@@ -67,6 +79,7 @@ final class ConnectionManager {
     private final Runnable resetListener = this::resetListenerBinding;
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
     private final AtomicInteger queued = new AtomicInteger();
+    private final BleServer ble;
     private final Object transportLock = new Object();
     private volatile State state;
     private volatile boolean listening;
@@ -75,7 +88,7 @@ final class ConnectionManager {
     private Socket transport;
     private Socket plainTransport;
     // Only the worker accesses the protocol streams and reconnect schedule.
-    private Channel channel;
+    private Relay channel;
     private long nextAttempt;
     private int retryDelay = 3_000;
 
@@ -84,6 +97,15 @@ final class ConnectionManager {
         listener = new ComponentName(context, NotificationRelay.class);
         relayIcons = new RelayIcons(context);
         store = new RelayStore(context);
+        ble = new BleServer(context, new BleServer.Listener() {
+            @Override public void onLinked(BleServer.Link link) {
+                attached(link);
+            }
+
+            @Override public void onLost(BleServer.Link link, String reason) {
+                detached(link, reason);
+            }
+        });
         Device saved = store.savedDevice();
         state = new State(saved != null && store.auto() && !store.paused()
                 ? Status.OFFLINE : Status.IDLE, saved, "");
@@ -174,6 +196,11 @@ final class ConnectionManager {
         return code.replaceAll("[\\s-]", "").toUpperCase(Locale.ROOT);
     }
 
+    static String token(String code) {
+        String normalized = normalizeCode(code);
+        return normalized.length() >= 96 ? normalized.substring(64) : normalized;
+    }
+
     static boolean validCode(String normalized) {
         return normalized.matches("[0-9A-F]{96}");
     }
@@ -184,9 +211,14 @@ final class ConnectionManager {
             generation++;
             id = generation;
             closeTransport();
-            setState(Status.CONNECTING, device, "");
+            setState(Status.CONNECTING, device, device.isBle() ? "正在等待电脑连接蓝牙" : "");
         }
-        worker.execute(() -> establish(id, device, false));
+        if (device.isBle()) {
+            main.post(() -> startBle(id, device, false));
+        } else {
+            main.post(() -> ble.stop(null, false));
+            worker.execute(() -> establish(id, device, false));
+        }
     }
 
     void disconnect(boolean forget) {
@@ -197,6 +229,7 @@ final class ConnectionManager {
             store.setPaused(true);
             setState(Status.IDLE, store.savedDevice(), "");
         }
+        main.post(() -> ble.stop(null, false));
     }
 
     void auto(boolean value) {
@@ -236,7 +269,7 @@ final class ConnectionManager {
                         JSONObject message = new JSONObject().put("type", "notification")
                                 .put("app", event.app).put("package", event.packageName)
                                 .put("title", event.title).put("text", event.text).put("time", event.time);
-                        RelayIcons.Icon icon = channel.iconCache ? relayIcons.find(event.packageName) : null;
+                        RelayIcons.Icon icon = channel.iconCache() ? relayIcons.find(event.packageName) : null;
                         channel.sendNotification(message, icon);
                         if (id == generation) store.record(event.app, true, "电脑已接收");
                     } catch (IOException | JSONException e) {
@@ -288,10 +321,77 @@ final class ConnectionManager {
             if (id != generation || state != now || !canReconnect(now.device)) return false;
             closeTransport();
             channel = null;
-            setState(Status.CONNECTING, now.device, "正在重新连接");
+            setState(Status.CONNECTING, now.device, now.device.isBle() ? "正在等待电脑连接蓝牙" : "正在重新连接");
         }
-        establish(id, now.device, true);
+        if (now.device.isBle()) {
+            main.post(() -> startBle(id, now.device, true));
+        } else {
+            establish(id, now.device, true);
+        }
         return true;
+    }
+
+    private void startBle(int id, Device device, boolean retry) {
+        if (id != generation) return;
+        String problem = ble.start(device.code(), Ble.deviceName(device.code()));
+        if (problem != null) failed(id, device, retry, problem);
+    }
+
+    private void attached(BleServer.Link link) {
+        int id = generation;
+        Device device = state.device;
+        if (device == null || !device.isBle() || id != generation) {
+            link.close();
+            return;
+        }
+        worker.execute(() -> finishBle(id, device, link));
+    }
+
+    private void finishBle(int id, Device device, BleServer.Link link) {
+        try {
+            JSONObject response = link.exchange(new JSONObject().put("type", "hello")
+                    .put("version", 1).put("token", token(device.code()))
+                    .put("phone", Build.MODEL).put("icon_cache", true), "ready");
+            link.iconCache(Boolean.TRUE.equals(response.opt("icon_cache")));
+            String name = response.optString("name", "").replaceAll("\\p{Cntrl}", "").strip();
+            if (name.length() > 100) name = name.substring(0, 100);
+            Device verified = Device.ble(device.code(), name, device.remember);
+            synchronized (transportLock) {
+                if (id != generation) {
+                    link.close();
+                    return;
+                }
+                channel = link;
+                retryDelay = 3_000;
+                nextAttempt = 0;
+                if (verified.remember) store.save(verified);
+                else store.forget();
+                store.setPaused(false);
+                setState(Status.CONNECTED, verified, "");
+            }
+        } catch (IOException | JSONException e) {
+            link.close();
+            failed(id, device, false, "蓝牙配对验证失败，请重新扫码配对");
+        }
+    }
+
+    private void detached(BleServer.Link link, String reason) {
+        int id = generation;
+        boolean retry;
+        synchronized (transportLock) {
+            if (id != generation) return;
+            if (link != null && channel != link) return;
+            channel = null;
+            Device device = state.device;
+            if (device == null || !device.isBle()) return;
+            delayRetry();
+            retry = canReconnect(device);
+            setState(Status.OFFLINE, device,
+                    store.auto() && device.remember ? "等待电脑通过蓝牙重新连接" : reason);
+        }
+        // Nobody will reconnect, so stop broadcasting now instead of letting the
+        // 120 second idle timeout do it.
+        if (!retry) main.post(() -> ble.stop(reason, false));
     }
 
     private void establish(int id, Device device, boolean retry) {
@@ -328,12 +428,12 @@ final class ConnectionManager {
             tls.startHandshake();
             Channel connected = new Channel(tls);
             JSONObject response = connected.exchange(new JSONObject().put("type", "hello")
-                    .put("version", 1).put("token", device.code.substring(64))
+                    .put("version", 1).put("token", device.code().substring(64))
                     .put("phone", Build.MODEL).put("icon_cache", true), "ready");
-            connected.iconCache = Boolean.TRUE.equals(response.opt("icon_cache"));
+            connected.iconCache(Boolean.TRUE.equals(response.opt("icon_cache")));
             String name = response.optString("name", "").replaceAll("\\p{Cntrl}", "").strip();
             if (name.length() > 100) name = name.substring(0, 100);
-            Device verified = new Device(device.ip, device.port, device.code, name, device.remember);
+            Device verified = Device.wifi(device.ip, device.port, device.code, name, device.remember);
             synchronized (transportLock) {
                 if (id != generation) return;
                 channel = connected;
@@ -392,6 +492,12 @@ final class ConnectionManager {
         Socket tls = transport;
         transport = null;
         plainTransport = null;
+        Relay active = channel;
+        channel = null;
+        if (active != null) {
+            // Closing the relay unblocks a worker waiting on a read.
+            active.close();
+        }
         if (tcp == null) return;
         // Closing TCP interrupts in-flight reads. TLS close may write to the network.
         closeSocket(tcp);
@@ -406,22 +512,36 @@ final class ConnectionManager {
         }
     }
 
-    private static final class Channel {
+    private static final class Channel implements Relay {
+        private final Socket socket;
         private final BufferedInputStream input;
         private final BufferedOutputStream output;
         private boolean iconCache;
 
         Channel(Socket socket) throws IOException {
+            this.socket = socket;
             input = new BufferedInputStream(socket.getInputStream());
             output = new BufferedOutputStream(socket.getOutputStream());
         }
 
-        JSONObject exchange(JSONObject request, String expected) throws IOException, JSONException {
+        @Override public boolean iconCache() {
+            return iconCache;
+        }
+
+        @Override public void iconCache(boolean value) {
+            iconCache = value;
+        }
+
+        @Override public void close() {
+            closeSocket(socket);
+        }
+
+        @Override public JSONObject exchange(JSONObject request, String expected) throws IOException, JSONException {
             send(request);
             return expect(receive(), expected);
         }
 
-        void sendNotification(JSONObject message, RelayIcons.Icon icon) throws IOException, JSONException {
+        @Override public void sendNotification(JSONObject message, RelayIcons.Icon icon) throws IOException, JSONException {
             if (icon != null) message.put("icon_id", icon.id());
             send(message);
             JSONObject response = receive();

@@ -114,18 +114,35 @@ final class RelayStore {
 
     ConnectionManager.Device savedDevice() {
         String ip = prefs.getString("ip", "");
+        String code = prefs.getString("code", "");
+        if (code.isEmpty()) return null;
+        String transport = prefs.getString("transport", ConnectionManager.Device.WIFI);
+        if (ConnectionManager.Device.BLE.equals(transport)) {
+            return ConnectionManager.Device.ble(code, prefs.getString("name", ""), true);
+        }
         if (ip.isEmpty()) return null;
-        return new ConnectionManager.Device(ip, prefs.getInt("port", 8765),
-                prefs.getString("code", ""), prefs.getString("name", ""), true);
+        return ConnectionManager.Device.wifi(ip, prefs.getInt("port", 8765),
+                code, prefs.getString("name", ""), true);
     }
 
     void save(ConnectionManager.Device device) {
-        prefs.edit().putString("ip", device.ip()).putInt("port", device.port())
+        prefs.edit().putString("transport", device.transport())
+                .putString("ip", device.ip()).putInt("port", device.port())
                 .putString("code", device.code()).putString("name", device.name()).apply();
     }
 
     void forget() {
-        prefs.edit().remove("ip").remove("port").remove("code").remove("name").apply();
+        prefs.edit().remove("transport").remove("ip").remove("port")
+                .remove("code").remove("name").apply();
+    }
+
+    /** auto, wifi or ble. Auto prefers Wi-Fi and falls back to Bluetooth. */
+    String mode() {
+        return prefs.getString("mode", "auto");
+    }
+
+    void setMode(String value) {
+        prefs.edit().putString("mode", value).apply();
     }
 
     static String appLabel(PackageManager pm, String name) {
