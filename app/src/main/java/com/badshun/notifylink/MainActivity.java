@@ -9,6 +9,7 @@ import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
@@ -20,6 +21,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -63,6 +67,8 @@ import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import rikka.shizuku.Shizuku;
+
 public final class MainActivity extends Activity {
     private enum Page { HOME, APPS, LOGS, CONNECT, SETTINGS }
     private enum LogFilter { ALL, SENT, FAILED }
@@ -77,10 +83,13 @@ public final class MainActivity extends Activity {
     private final Runnable observer = this::refresh;
     private final ExecutorService discovery = Executors.newSingleThreadExecutor();
     private final ExecutorService appQueries = Executors.newSingleThreadExecutor();
+    private final ExecutorService shizukuTasks = Executors.newSingleThreadExecutor();
     private ConnectionManager connection;
     private Palette color;
     private Page page = Page.HOME;
     private Page beforeSettings = Page.HOME;
+    private static final int BLE_PERMISSION = 7;
+    private Runnable pendingBluetoothAction;
     private LogFilter logFilter = LogFilter.ALL;
     private LinearLayout root;
     private LinearLayout content;
@@ -120,6 +129,31 @@ public final class MainActivity extends Activity {
     private boolean queryingApps;
     private boolean started;
     private boolean resumed;
+    private final Shizuku.OnRequestPermissionResultListener shizukuPermission = (requestCode, grantResult) ->
+            runOnUiThread(() -> {
+                if (requestCode != ShizukuBridge.PERMISSION_REQUEST) return;
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    grantThroughShizuku();
+                } else {
+                    Toast.makeText(this, "Shizuku 授权被拒绝，可继续使用系统设置授权", Toast.LENGTH_LONG).show();
+                    if (page == Page.SETTINGS) updateBody(this::settingsPage);
+                }
+            });
+    private Shizuku.UserServiceArgs shizukuArgs;
+    private IShizukuShell shizukuShell;
+    private boolean shizukuBinding;
+    private final ServiceConnection shizukuConnection = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            shizukuBinding = false;
+            shizukuShell = IShizukuShell.Stub.asInterface(binder);
+            runShizukuSetup();
+        }
+
+        @Override public void onServiceDisconnected(ComponentName name) {
+            shizukuBinding = false;
+            shizukuShell = null;
+        }
+    };
     private int restoreAppPosition = -1;
     private int restoreAppTop;
 
@@ -127,6 +161,12 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         connection = ConnectionManager.get(this);
         color = Palette.current(getResources().getConfiguration());
+        try {
+            Shizuku.addRequestPermissionResultListener(shizukuPermission);
+        } catch (Throwable ignored) {
+            // Shizuku is optional; without it every path still falls back to system settings.
+        }
+        shizukuArgs = ShizukuBridge.userServiceArgs(getApplicationContext());
         appIcons = new AppIconLoader(getPackageManager(), () -> {
             if (appList != null) appList.invalidate();
         });
@@ -226,6 +266,13 @@ public final class MainActivity extends Activity {
         dismissConnectionDialog();
         discovery.shutdownNow();
         appQueries.shutdownNow();
+        shizukuTasks.shutdownNow();
+        unbindShizuku();
+        try {
+            Shizuku.removeRequestPermissionResultListener(shizukuPermission);
+        } catch (Throwable ignored) {
+            // Nothing to detach when Shizuku is absent.
+        }
         appIcons.close();
         super.onDestroy();
     }
@@ -418,10 +465,17 @@ public final class MainActivity extends Activity {
                         color.green(), color.greenInk(), null, null);
                 section(content, "设备连接");
                 LinearLayout card = card(color.surface(), 16);
-                LinearLayout address = horizontal();
-                address.addView(fieldValue("目标 IP 地址", device.ip()), new LinearLayout.LayoutParams(0, WRAP, 2));
-                address.addView(fieldValue("端口", Integer.toString(device.port())), new LinearLayout.LayoutParams(0, WRAP, 1));
-                card.addView(address);
+                if (device.isBle()) {
+                    LinearLayout channel = horizontal();
+                    channel.addView(fieldValue("连接方式", "蓝牙直连"), new LinearLayout.LayoutParams(0, WRAP, 1));
+                    channel.addView(fieldValue("加密", "AES‑256‑GCM"), new LinearLayout.LayoutParams(0, WRAP, 1));
+                    card.addView(channel);
+                } else {
+                    LinearLayout address = horizontal();
+                    address.addView(fieldValue("目标 IP 地址", device.ip()), new LinearLayout.LayoutParams(0, WRAP, 2));
+                    address.addView(fieldValue("端口", Integer.toString(device.port())), new LinearLayout.LayoutParams(0, WRAP, 1));
+                    card.addView(address);
+                }
                 actions(card, button("修改连接", false, this::startConnect),
                         button("断开连接", true, () -> connection.disconnect(false)));
                 content.addView(card);
@@ -453,8 +507,13 @@ public final class MainActivity extends Activity {
         String listenerLabel = drawnListening ? "运行中" : drawnAuthorized ? "等待启动，点按重试" : "待授权";
         services.addView(statusRow("通知监听服务", listenerLabel,
                 drawnListening ? color.greenInk() : color.muted(), () -> {
-                    if (!connection.listening() && authorized()) connection.recoverListener();
-                    else openNotificationAccess();
+                    if (!connection.listening() && authorized()) {
+                        connection.recoverListener();
+                    } else if (!authorized() && ShizukuBridge.available() && ShizukuBridge.permitted()) {
+                        grantThroughShizuku();
+                    } else {
+                        openNotificationAccess();
+                    }
                 }));
         divider(services, 8);
         boolean online = drawnState.status() == ConnectionManager.Status.CONNECTED;
@@ -507,7 +566,12 @@ public final class MainActivity extends Activity {
     private void openPairingLink(Intent intent) {
         if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
         Uri link = intent.getData();
-        if (link == null || !"notifylink".equals(link.getScheme()) || !"pair".equals(link.getHost())) return;
+        if (link == null || !"notifylink".equals(link.getScheme())) return;
+        if ("ble".equals(link.getHost())) {
+            openBluetoothLink(link);
+            return;
+        }
+        if (!"pair".equals(link.getHost())) return;
 
         ConnectionManager.Device device;
         try {
@@ -518,7 +582,7 @@ public final class MainActivity extends Activity {
             int number = parsePort(pairingParameter(link, "port"));
             String normalized = ConnectionManager.normalizeCode(pairingParameter(link, "code"));
             if (!ConnectionManager.validCode(normalized)) throw new IllegalArgumentException();
-            device = new ConnectionManager.Device(address, number, normalized, "", true);
+            device = ConnectionManager.Device.wifi(address, number, normalized, "", true);
         } catch (IllegalArgumentException e) {
             Toast.makeText(this, "配对链接无效，请重新扫描电脑端二维码", Toast.LENGTH_LONG).show();
             return;
@@ -556,6 +620,45 @@ public final class MainActivity extends Activity {
         return values.get(0);
     }
 
+    private void openBluetoothLink(Uri link) {
+        String normalized;
+        try {
+            normalized = ConnectionManager.normalizeCode(pairingParameter(link, "code"));
+            if (!ConnectionManager.validCode(normalized)) throw new IllegalArgumentException();
+        } catch (IllegalArgumentException e) {
+            Toast.makeText(this, "蓝牙配对链接无效，请重新扫描电脑端二维码", Toast.LENGTH_LONG).show();
+            return;
+        }
+        connection.store.setMode(ConnectionManager.Device.BLE);
+        code = normalized;
+        withBluetooth(() -> {
+            connection.connect(ConnectionManager.Device.ble(normalized, "", true));
+            open(Page.HOME);
+            Toast.makeText(this, "正在通过蓝牙连接电脑…", Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    /** Bluetooth advertising needs a runtime permission from Android 12. */
+    private void withBluetooth(Runnable action) {
+        if (android.os.Build.VERSION.SDK_INT < 31) {
+            action.run();
+            return;
+        }
+        List<String> missing = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.BLUETOOTH_ADVERTISE);
+        }
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.BLUETOOTH_CONNECT);
+        }
+        if (missing.isEmpty()) {
+            action.run();
+            return;
+        }
+        pendingBluetoothAction = action;
+        requestPermissions(missing.toArray(new String[0]), BLE_PERMISSION);
+    }
+
     private void startConnect() {
         var current = connection.state().device();
         ip = current == null ? "" : current.ip();
@@ -582,6 +685,20 @@ public final class MainActivity extends Activity {
         networkStatus = text(wifiStatus(), 13, color.greenInk(), true);
         network.addView(networkStatus);
         margin(content, network, 14);
+
+        LinearLayout bluetooth = card(color.surface(), 15);
+        bluetooth.addView(text("蓝牙直连", 16, color.text(), true));
+        margin(bluetooth, text("不需要手机和电脑在同一 Wi‑Fi。用扫码软件扫描电脑端「蓝牙」标签下的二维码，"
+                + "链接会直接打开 NotifyLink 并通过蓝牙连接。也可以先在设置里把连接方式改为蓝牙。",
+                13, color.muted(), false), 5);
+        var saved = connection.store.savedDevice();
+        if (saved != null && saved.isBle()) {
+            margin(bluetooth, button("通过蓝牙连接 " + saved.label(), true, () -> withBluetooth(() -> {
+                connection.connect(saved);
+                open(Page.HOME);
+            })), 10);
+        }
+        margin(content, bluetooth, 14);
 
         LinearLayout heading = horizontal();
         heading.setGravity(Gravity.CENTER_VERTICAL);
@@ -717,7 +834,7 @@ public final class MainActivity extends Activity {
             codeInput.requestFocus();
             return;
         }
-        connect(new ConnectionManager.Device(ip, number, normalized, selectedPeer, remember));
+        connect(ConnectionManager.Device.wifi(ip, number, normalized, selectedPeer, remember));
     }
 
     private static int parsePort(String value) {
@@ -1129,16 +1246,25 @@ public final class MainActivity extends Activity {
     }
 
     private void settingsPage() {
+        section(content, "连接方式");
+        content.addView(connectionModeCard());
         content.addView(text("转发服务", 14, color.muted(), true));
         LinearLayout services = card(color.surface(), 14);
         services.addView(statusRow("通知使用权", authorized() ? "已授权" : "待授权",
-                authorized() ? color.greenInk() : color.muted(), this::openNotificationAccess));
+                authorized() ? color.greenInk() : color.muted(), () -> {
+                    if (!authorized() && ShizukuBridge.available() && ShizukuBridge.permitted()) {
+                        grantThroughShizuku();
+                    } else {
+                        openNotificationAccess();
+                    }
+                }));
         divider(services, 6);
         margin(services, toggle("后台自动重连", connection.store.auto(), connection::auto), 3);
         margin(services, text("记住电脑后，设备恢复在线时自动重新连接。", 13, color.muted(), false), 3);
         margin(services, toggle("暂停转发", connection.store.forwardingPaused(), connection::pauseForwarding), 4);
         margin(services, toggle("状态通知详情", connection.store.statusEnabled(), this::setStatusNotification), 4);
         margin(content, services, 8);
+        shizukuCard();
 
         section(content, "设备与隐私");
         LinearLayout security = card(color.surface(), 15);
@@ -1159,6 +1285,118 @@ public final class MainActivity extends Activity {
         margin(content, button("查看连接帮助", false, this::help), 14);
     }
 
+    private LinearLayout connectionModeCard() {
+        LinearLayout card = card(color.surface(), 16);
+        card.addView(text("手机与电脑之间的传输通道", 13, color.muted(), false));
+        LinearLayout row = horizontal();
+        String mode = connection.store.mode();
+        String[][] options = {{"auto", "自动"}, {"wifi", "Wi‑Fi"}, {"ble", "蓝牙"}};
+        for (int i = 0; i < options.length; i++) {
+            String key = options[i][0];
+            Button option = button(options[i][1], mode.equals(key), () -> changeMode(key));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, WRAP, 1);
+            if (i > 0) params.leftMargin = dp(8);
+            row.addView(option, params);
+        }
+        margin(card, row, 10);
+        String detail = switch (mode) {
+            case ConnectionManager.Device.BLE -> "蓝牙直连：不需要同一 Wi‑Fi，首次请扫描电脑端「蓝牙」二维码。";
+            case ConnectionManager.Device.WIFI -> "局域网：手机和电脑需在同一 Wi‑Fi，通过扫码或手动填写地址连接。";
+            default -> "自动：已保存 Wi‑Fi 地址时优先走局域网，否则使用蓝牙。";
+        };
+        card.addView(text(detail, 12, color.muted(), false));
+        var current = connection.state().device();
+        if (current != null) {
+            margin(card, text("当前通道：" + (current.isBle() ? "蓝牙直连" : "局域网 " + current.ip()),
+                    12, color.muted(), false), 4);
+        }
+        return card;
+    }
+
+    private void changeMode(String mode) {
+        connection.store.setMode(mode);
+        var current = connection.state();
+        if (current.status() == ConnectionManager.Status.CONNECTED
+                || current.status() == ConnectionManager.Status.CONNECTING) {
+            connection.disconnect(false);
+            Toast.makeText(this, "连接方式已切换，请在首页重新连接", Toast.LENGTH_LONG).show();
+        }
+        if (page == Page.SETTINGS) updateBody(this::settingsPage);
+    }
+
+    private void shizukuCard() {
+        section(content, "Shizuku 增强（可选）");
+        LinearLayout card = card(color.surface(), 14);
+        boolean available = ShizukuBridge.available();
+        boolean permitted = available && ShizukuBridge.permitted();
+        if (!available) {
+            card.addView(text("未检测到 Shizuku。安装并启动 Shizuku 后，可一键授予通知使用权并优化后台保活。",
+                    13, color.muted(), false));
+        } else if (!permitted) {
+            card.addView(text("已检测到 Shizuku。授权给 NotifyLink 后，可自动完成通知使用权、通知权限和后台保活设置。",
+                    13, color.muted(), false));
+            margin(card, button("授权 Shizuku", true, ShizukuBridge::requestPermission), 10);
+        } else {
+            card.addView(text("已授权 Shizuku。可一键完成通知使用权、通知权限、电池白名单和待机分组。",
+                    13, color.muted(), false));
+            margin(card, button("一键配置", true, this::grantThroughShizuku), 10);
+        }
+        margin(content, card, 8);
+    }
+
+    private void grantThroughShizuku() {
+        if (!ShizukuBridge.available() || !ShizukuBridge.permitted()) {
+            ShizukuBridge.requestPermission();
+            return;
+        }
+        if (shizukuShell != null) {
+            runShizukuSetup();
+            return;
+        }
+        if (shizukuBinding) return;
+        shizukuBinding = true;
+        try {
+            Shizuku.bindUserService(shizukuArgs, shizukuConnection);
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                if (shizukuBinding && shizukuShell == null) {
+                    shizukuBinding = false;
+                    Toast.makeText(this, "Shizuku 服务连接超时，请稍后重试", Toast.LENGTH_LONG).show();
+                }
+            }, 5000);
+        } catch (Throwable error) {
+            shizukuBinding = false;
+            Toast.makeText(this, "无法连接 Shizuku 服务：" + error, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void runShizukuSetup() {
+        var shell = shizukuShell;
+        if (shell == null) return;
+        Toast.makeText(this, "正在通过 Shizuku 配置…", Toast.LENGTH_SHORT).show();
+        var app = getApplicationContext();
+        shizukuTasks.execute(() -> {
+            var report = ShizukuBridge.grantAll(app, shell);
+            runOnUiThread(() -> {
+                unbindShizuku();
+                if (isFinishing() || isDestroyed()) return;
+                if (report.listener()) connection.recoverListener();
+                Toast.makeText(this, report.summary(), Toast.LENGTH_LONG).show();
+                if (page == Page.HOME) updateBody(this::home);
+                else if (page == Page.SETTINGS) updateBody(this::settingsPage);
+            });
+        });
+    }
+
+    private void unbindShizuku() {
+        shizukuShell = null;
+        shizukuBinding = false;
+        try {
+            Shizuku.unbindUserService(shizukuArgs, shizukuConnection, true);
+        } catch (Throwable ignored) {
+            // Not bound or Shizuku already gone.
+        }
+    }
+
     private void setStatusNotification(boolean enabled) {
         if (enabled && android.os.Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -1173,6 +1411,13 @@ public final class MainActivity extends Activity {
         if (code == 1) {
             connection.statusEnabled(results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED);
             if (page == Page.SETTINGS) updateBody(this::settingsPage);
+        } else if (code == BLE_PERMISSION) {
+            Runnable action = pendingBluetoothAction;
+            pendingBluetoothAction = null;
+            boolean granted = results.length > 0;
+            for (int result : results) granted &= result == PackageManager.PERMISSION_GRANTED;
+            if (granted && action != null) action.run();
+            else Toast.makeText(this, "没有附近设备权限，无法使用蓝牙连接", Toast.LENGTH_LONG).show();
         }
     }
 
