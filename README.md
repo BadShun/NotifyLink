@@ -2,7 +2,7 @@
 
 ![NotifyLink 应用图标](docs/app-icon.png)
 
-NotifyLink 将已选择的 Android 应用的新通知通过 Wi‑Fi 转发到电脑。手机端支持扫码配对、局域网发现、手动 IPv4 连接、TLS 加密传输、断线自动重连、应用白名单和转发日志。
+NotifyLink 将已选择的 Android 应用的新通知通过 Wi‑Fi 转发到电脑。手机端支持扫码配对、局域网发现、手动 IPv4 连接、TLS 加密传输、蓝牙直连、断线自动重连、应用白名单和转发日志。
 
 ## 安装与连接
 
@@ -16,11 +16,32 @@ NotifyLink 将已选择的 Android 应用的新通知通过 Wi‑Fi 转发到电
 
 手机端仅保存日志的应用、时间、结果和原因。NotifyLink Desktop 可通过系统通知显示收到的标题和正文。Android 或来源应用隐藏的通知内容可能无法转发。在 OriginOS 上，系统可能冻结后台转发。可前往「设置 → 电池 → 后台耗电管理 → NotifyLink」，选择「允许后台高耗电」。返回应用时，NotifyLink 会立即检查连接，已记住的电脑可按自动重连设置恢复。
 
+## 蓝牙直连
+
+除局域网外，也可以用蓝牙把通知转发到电脑。手机作为 GATT 外设广播，电脑作为中心设备连接，因此不需要同一 Wi‑Fi，也不占用路由器端口。
+
+1. 在电脑端「配对手机」页把配对码生成好，页面下半部分是「蓝牙直连」。
+2. 用扫码软件扫描蓝牙二维码（`notifylink://ble?code=…`），链接会直接打开 NotifyLink 并开始等待；也可以在电脑上点「通过蓝牙连接」，让电脑主动搜索手机。
+3. 手机首次使用会请求「附近的设备」权限（Android 12 及以上）。
+4. 在「设置 → 连接方式」可以在「自动 / Wi‑Fi / 蓝牙」之间切换，首页会显示当前走的是哪条通道。
+
+蓝牙通道使用自定义 GATT 服务（`6e6f7469-6c69-6e6b-0001-…`），消息按 MTU 分片传输，握手用配对码证明身份，之后整条通道用 AES‑256‑GCM 加密，密钥由配对码经 HKDF‑SHA256 派生。电脑端不保存配对码原文，只用它的 SHA‑256。
+
 ## 应用图标缓存
 
 手机与电脑在现有的 TLS JSON 行协议中通过 `hello` 和 `ready` 的 `icon_cache: true` 协商图标支持。协商后，`notification` 可以携带 `icon_id`（64×64 PNG 的小写 SHA-256）。电脑命中本地缓存时直接回复 `ack`。缺失时先回复 `{"type":"icon_request","icon_id":"…"}`，手机再发送 `{"type":"app_icon","icon_id":"…","png":"…"}`，其中 `png` 是最多 20 KiB 的 PNG 经 Base64 编码后的内容。处理后电脑回复 `ack`。普通通知仍可在旧版接收端转发。
 
 电脑将图标保存为 `~/.notifylink/icons/<icon_id>.png`，或保存在 `--config-dir` 指定目录的 `icons` 子目录。重启接收端后继续使用同一份缓存。Linux 桌面通知可显示缓存中的图标。
+
+## Shizuku 可选增强
+
+安装并启动 Shizuku（ADB 或 root 模式均可）后，可在「设置 → Shizuku 增强」把 Shizuku 授权给 NotifyLink，然后一键完成：
+
+- 授予通知使用权（`cmd notification allow_listener`）
+- 授予 Android 13 及以上的通知权限
+- 加入电池优化白名单，并把待机分组设为 `active`
+
+不安装 Shizuku 时功能不受影响，仍可从系统设置手动授权。实现只执行固定的几条命令，并对结果做回读校验；不会把任意文本拼接进 shell。
 
 ## 本地构建
 
