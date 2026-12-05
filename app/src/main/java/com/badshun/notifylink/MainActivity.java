@@ -64,7 +64,7 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 public final class MainActivity extends Activity {
-    private enum Page { HOME, APPS, LOGS, CONNECT, SETTINGS }
+    private enum Page { HOME, APPS, LOGS, CONNECT, SETTINGS, GUIDE }
     private enum LogFilter { ALL, SENT, FAILED }
     private record ListedApp(String name, String packageName, String sourcePath, ResolveInfo launcher) {}
 
@@ -237,7 +237,9 @@ public final class MainActivity extends Activity {
     }
 
     private void navigateBack() {
-        open(page == Page.SETTINGS ? beforeSettings : Page.HOME);
+        if (page == Page.SETTINGS) open(beforeSettings);
+        else if (page == Page.GUIDE) open(Page.SETTINGS);
+        else open(Page.HOME);
     }
 
     @android.annotation.TargetApi(33)
@@ -301,6 +303,7 @@ public final class MainActivity extends Activity {
             case LOGS -> header("转发日志", null, false, "清空", this::confirmClear);
             case CONNECT -> header("连接设备", null, true, null, null);
             case SETTINGS -> header("设置", null, true, null, null);
+            case GUIDE -> header("保持后台运行", null, true, null, null);
         }
 
         if (page == Page.APPS) {
@@ -322,6 +325,7 @@ public final class MainActivity extends Activity {
             case CONNECT -> connectPage();
             case LOGS -> logPage();
             case SETTINGS -> settingsPage();
+            case GUIDE -> guidePage();
         }
         if (page == Page.HOME || page == Page.LOGS) bottomNavigation();
     }
@@ -1156,7 +1160,16 @@ public final class MainActivity extends Activity {
                     }).show()), 12);
         }
         content.addView(security);
-        margin(content, button("查看连接帮助", false, this::help), 14);
+        margin(content, button("保持后台运行", false, this::openBackgroundGuide), 14);
+        margin(content, button("查看连接帮助", false, this::help), 8);
+    }
+
+    private void openBackgroundGuide() {
+        open(Page.GUIDE);
+    }
+
+    private void guidePage() {
+        new BackgroundGuidePage(this, color, content, () -> updateBody(this::guidePage)).fill();
     }
 
     private void setStatusNotification(boolean enabled) {
