@@ -7,7 +7,7 @@ import android.graphics.Path;
 import android.view.View;
 
 final class LineIcon extends View {
-    enum Mark { HOME, APPS, LOG, GEAR, BACK, LINK, MONITOR, WIFI, CHECK, ALERT, PLUS, LOCK, SEARCH }
+    enum Mark { HOME, APPS, LOG, GEAR, BACK, NEXT, LINK, MONITOR, WIFI, CHECK, ALERT, PLUS, LOCK, SEARCH, BATTERY }
     private final Mark mark;
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path line = new Path();
@@ -57,6 +57,7 @@ final class LineIcon extends View {
                 path(canvas, 13,5, 6,12, 13,19);
                 path(canvas, 6,12, 21,12);
             }
+            case NEXT -> path(canvas, 9, 5, 16, 12, 9, 19);
             case LINK -> {
                 rect(canvas, 2, 4, 17, 15, 2);
                 path(canvas, 9,15, 9,19);
@@ -100,6 +101,11 @@ final class LineIcon extends View {
             case SEARCH -> {
                 canvas.drawCircle(10, 10, 5.5f, ink);
                 path(canvas, 14.5f,14.5f, 20,20);
+            }
+            case BATTERY -> {
+                rect(canvas, 3, 6, 19, 18, 2);
+                path(canvas, 22, 10, 22, 14);
+                path(canvas, 12, 8.5f, 9, 12, 13, 12, 10, 15.5f);
             }
         }
         canvas.restore();

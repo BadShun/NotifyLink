@@ -104,6 +104,39 @@ final class RelayStore {
         prefs.edit().putBoolean("statusEnabled", value).apply();
     }
 
+    String backgroundGuideOverride() {
+        return prefs.getString("backgroundGuideOverride", "");
+    }
+
+    void setBackgroundGuideOverride(String name) {
+        prefs.edit().putString("backgroundGuideOverride", name).apply();
+    }
+
+    boolean initialBackgroundSetupPending() {
+        return prefs.getBoolean("initialBackgroundSetupPending", false);
+    }
+
+    void requestInitialBackgroundSetup() {
+        prefs.edit().putBoolean("initialBackgroundSetupPending", true).apply();
+    }
+
+    boolean backgroundSetupCompleted() {
+        return prefs.getBoolean("backgroundSetupCompleted", false);
+    }
+
+    void completeBackgroundSetup() {
+        prefs.edit().putBoolean("backgroundSetupCompleted", true).remove("initialBackgroundSetupPending").apply();
+    }
+
+    boolean recentsLockReviewed(BackgroundGuide guide) {
+        // The previous confirmation covered the recent-task lock as well.
+        return prefs.getBoolean("backgroundGuideConfirmed." + guide.name(), false);
+    }
+
+    void setRecentsLockReviewed(BackgroundGuide guide, boolean value) {
+        prefs.edit().putBoolean("backgroundGuideConfirmed." + guide.name(), value).apply();
+    }
+
     boolean paused() {
         return prefs.getBoolean("paused", false);
     }

@@ -7,6 +7,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -64,7 +65,7 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 public final class MainActivity extends Activity {
-    private enum Page { HOME, APPS, LOGS, CONNECT, SETTINGS }
+    private enum Page { HOME, APPS, LOGS, CONNECT, SETTINGS, BACKGROUND, BACKGROUND_POWER, BACKGROUND_LOCK }
     private enum LogFilter { ALL, SENT, FAILED }
     private record ListedApp(String name, String packageName, String sourcePath, ResolveInfo launcher) {}
 
@@ -81,6 +82,10 @@ public final class MainActivity extends Activity {
     private Palette color;
     private Page page = Page.HOME;
     private Page beforeSettings = Page.HOME;
+    private Page beforeBackground = Page.HOME;
+    private BackgroundProtection backgroundProtection;
+    private BackgroundGuide detectedGuide;
+    private BackgroundGuide backgroundGuide;
     private LogFilter logFilter = LogFilter.ALL;
     private LinearLayout root;
     private LinearLayout content;
@@ -126,13 +131,25 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         connection = ConnectionManager.get(this);
+        if (!connection.store.backgroundSetupCompleted() && !connection.store.initialBackgroundSetupPending()
+                && isFirstInstall()) {
+            connection.store.requestInitialBackgroundSetup();
+        }
         color = Palette.current(getResources().getConfiguration());
+        backgroundProtection = BackgroundProtection.read(this);
+        detectedGuide = BackgroundGuide.detect();
+        backgroundGuide = detectedGuide;
+        String guideOverride = connection.store.backgroundGuideOverride();
+        for (BackgroundGuide guide : BackgroundGuide.values()) {
+            if (guide.name().equals(guideOverride)) backgroundGuide = guide;
+        }
         appIcons = new AppIconLoader(getPackageManager(), () -> {
             if (appList != null) appList.invalidate();
         });
         if (state != null) {
             page = Page.valueOf(state.getString("page", Page.HOME.name()));
             beforeSettings = Page.valueOf(state.getString("beforeSettings", Page.HOME.name()));
+            beforeBackground = Page.valueOf(state.getString("beforeBackground", Page.HOME.name()));
             query = state.getString("query", "");
             restoreAppPosition = state.getInt("appPosition", -1);
             restoreAppTop = state.getInt("appTop", 0);
@@ -176,6 +193,7 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(state);
         state.putString("page", page.name());
         state.putString("beforeSettings", beforeSettings.name());
+        state.putString("beforeBackground", beforeBackground.name());
         state.putString("query", query);
         state.putString("filter", logFilter.name());
         state.putString("ip", ip);
@@ -196,8 +214,6 @@ public final class MainActivity extends Activity {
         if (page == Page.APPS) {
             loadApps();
             appList.invalidate();
-        } else if (page == Page.SETTINGS) {
-            updateBody(this::settingsPage);
         }
         refresh();
     }
@@ -212,6 +228,14 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        var previous = backgroundProtection;
+        backgroundProtection = BackgroundProtection.read(this);
+        if (page == Page.SETTINGS) updateBody(this::settingsPage);
+        else if (backgroundProtection != previous) {
+            if (page == Page.HOME) updateBody(this::home);
+            else if (page == Page.BACKGROUND) updateBody(this::backgroundPage);
+            else if (page == Page.BACKGROUND_POWER) updateBody(this::backgroundPowerPage);
+        }
         connection.recoverListener();
         connection.checkConnectionNow();
         refresh();
@@ -237,7 +261,12 @@ public final class MainActivity extends Activity {
     }
 
     private void navigateBack() {
-        open(page == Page.SETTINGS ? beforeSettings : Page.HOME);
+        open(switch (page) {
+            case SETTINGS -> beforeSettings;
+            case BACKGROUND -> beforeBackground;
+            case BACKGROUND_POWER, BACKGROUND_LOCK -> Page.BACKGROUND;
+            default -> Page.HOME;
+        });
     }
 
     @android.annotation.TargetApi(33)
@@ -257,7 +286,10 @@ public final class MainActivity extends Activity {
     private void open(Page next) {
         if (page == next) return;
         hideKeyboard();
-        if (next == Page.SETTINGS) beforeSettings = page;
+        if (next == Page.SETTINGS && page != Page.BACKGROUND) beforeSettings = page;
+        if (next == Page.BACKGROUND && page != Page.BACKGROUND_POWER && page != Page.BACKGROUND_LOCK) {
+            beforeBackground = page;
+        }
         if (page == Page.APPS) appIcons.setVisible(List.of());
         if (page == Page.CONNECT) {
             scanRequest++;
@@ -301,6 +333,9 @@ public final class MainActivity extends Activity {
             case LOGS -> header("转发日志", null, false, "清空", this::confirmClear);
             case CONNECT -> header("连接设备", null, true, null, null);
             case SETTINGS -> header("设置", null, true, null, null);
+            case BACKGROUND -> header("后台连接保护", null, true, null, null);
+            case BACKGROUND_POWER -> header("允许后台耗电", null, true, null, null);
+            case BACKGROUND_LOCK -> header("锁定最近任务", null, true, null, null);
         }
 
         if (page == Page.APPS) {
@@ -322,6 +357,9 @@ public final class MainActivity extends Activity {
             case CONNECT -> connectPage();
             case LOGS -> logPage();
             case SETTINGS -> settingsPage();
+            case BACKGROUND -> backgroundPage();
+            case BACKGROUND_POWER -> backgroundPowerPage();
+            case BACKGROUND_LOCK -> backgroundLockPage();
         }
         if (page == Page.HOME || page == Page.LOGS) bottomNavigation();
     }
@@ -411,6 +449,7 @@ public final class MainActivity extends Activity {
         drawnListening = connection.listening();
         drawnAuthorized = authorized();
         drawnPaused = connection.store.forwardingPaused();
+        setupNotices(drawnAuthorized);
         var device = drawnState.device();
         switch (drawnState.status()) {
             case CONNECTED -> {
@@ -450,13 +489,15 @@ public final class MainActivity extends Activity {
 
         section(content, "服务状态");
         LinearLayout services = card(color.surface(), 14);
-        String listenerLabel = drawnListening ? "运行中" : drawnAuthorized ? "等待启动，点按重试" : "待授权";
-        services.addView(statusRow("通知监听服务", listenerLabel,
-                drawnListening ? color.greenInk() : color.muted(), () -> {
-                    if (!connection.listening() && authorized()) connection.recoverListener();
-                    else openNotificationAccess();
-                }));
-        divider(services, 8);
+        if (drawnAuthorized) {
+            String listenerLabel = drawnListening ? "运行中" : "等待启动，点按重试";
+            services.addView(statusRow("通知监听服务", listenerLabel,
+                    drawnListening ? color.greenInk() : color.amberInk(), () -> {
+                        if (!connection.listening() && authorized()) connection.recoverListener();
+                        else openNotificationAccess();
+                    }));
+            divider(services, 8);
+        }
         boolean online = drawnState.status() == ConnectionManager.Status.CONNECTED;
         boolean enabled = !connection.store.apps().isEmpty();
         String forwardLabel = drawnPaused ? "已暂停" : !online ? "等待连接"
@@ -477,6 +518,73 @@ public final class MainActivity extends Activity {
         space(stats, 10);
         stats.addView(stat(drawnCounts.failed(), "转发失败", color.redInk()), new LinearLayout.LayoutParams(0, WRAP, 1));
         content.addView(stats);
+    }
+
+    @SuppressWarnings("deprecation") // The int flags overload also supports Android 11 and 12.
+    private boolean isFirstInstall() {
+        try {
+            var installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return installed.firstInstallTime > 0 && installed.firstInstallTime == installed.lastUpdateTime;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+
+    private boolean needsBackgroundSetupNotice() {
+        return !connection.store.backgroundSetupCompleted()
+                && (backgroundProtection == BackgroundProtection.RESTRICTED || connection.store.initialBackgroundSetupPending());
+    }
+
+    private void setupNotices(boolean listenerAuthorized) {
+        boolean backgroundNotice = needsBackgroundSetupNotice();
+        if (listenerAuthorized && !backgroundNotice) return;
+
+        LinearLayout notices = vertical();
+        if (!listenerAuthorized) {
+            notices.addView(setupNotice(ALERT, "通知监听服务未授权",
+                    "授予通知使用权后，NotifyLink 才能读取并转发手机通知。",
+                    color.red(), color.redInk(), "去授权", this::openNotificationAccess));
+        }
+        if (backgroundNotice) {
+            boolean restricted = backgroundProtection == BackgroundProtection.RESTRICTED;
+            String title = restricted ? "后台运行受限" : "设置后台连接保护";
+            String detail = restricted ? "Android 已限制 NotifyLink 的后台活动，熄屏后可能断开电脑连接。"
+                    : "请按引导设置后台耗电和最近任务锁，降低熄屏后断连的风险。";
+            margin(notices, setupNotice(restricted ? ALERT : BATTERY, title, detail,
+                    color.amber(), color.amberInk(), "去设置", () -> open(Page.BACKGROUND)),
+                    listenerAuthorized ? 0 : 10);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
+        params.bottomMargin = dp(12);
+        content.addView(notices, params);
+    }
+
+    private LinearLayout setupNotice(LineIcon.Mark mark, String title, String detail, int shade, int ink,
+                                     String action, Runnable onAction) {
+        LinearLayout notice = card(shade, 14);
+        GradientDrawable frame = round(shade, 17);
+        frame.setStroke(dp(1), (ink & 0x00FFFFFF) | 0x66000000);
+        notice.setBackground(frame);
+
+        LinearLayout heading = horizontal();
+        FrameLayout badge = new FrameLayout(this);
+        badge.setBackground(round(ink, 10));
+        badge.addView(icon(mark, shade), frame(22, 22));
+        heading.addView(badge, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        space(heading, 10);
+        LinearLayout labels = vertical();
+        TextView name = text(title, 17, ink, true);
+        name.setAccessibilityHeading(true);
+        labels.addView(name);
+        margin(labels, text(detail, 14, ink, false), 4);
+        heading.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1));
+        notice.addView(heading);
+
+        LinearLayout.LayoutParams actionSize = new LinearLayout.LayoutParams(WRAP, WRAP);
+        actionSize.gravity = Gravity.END;
+        actionSize.topMargin = dp(8);
+        notice.addView(button(action, ink, shade, onAction), actionSize);
+        return notice;
     }
 
     private void hero(String title, String subtitle, String detail, LineIcon.Mark mark, int background, int ink,
@@ -1129,11 +1237,18 @@ public final class MainActivity extends Activity {
     }
 
     private void settingsPage() {
+        boolean listenerAuthorized = authorized();
+        setupNotices(listenerAuthorized);
         content.addView(text("转发服务", 14, color.muted(), true));
         LinearLayout services = card(color.surface(), 14);
-        services.addView(statusRow("通知使用权", authorized() ? "已授权" : "待授权",
-                authorized() ? color.greenInk() : color.muted(), this::openNotificationAccess));
-        divider(services, 6);
+        if (listenerAuthorized) {
+            services.addView(statusRow("通知使用权", "已授权", color.greenInk(), this::openNotificationAccess));
+            divider(services, 6);
+        }
+        if (!needsBackgroundSetupNotice()) {
+            services.addView(statusRow("后台连接保护", "查看设置", color.muted(), () -> open(Page.BACKGROUND)));
+            divider(services, 6);
+        }
         margin(services, toggle("后台自动重连", connection.store.auto(), connection::auto), 3);
         margin(services, text("记住电脑后，设备恢复在线时自动重新连接。", 13, color.muted(), false), 3);
         margin(services, toggle("暂停转发", connection.store.forwardingPaused(), connection::pauseForwarding), 4);
@@ -1157,6 +1272,196 @@ public final class MainActivity extends Activity {
         }
         content.addView(security);
         margin(content, button("查看连接帮助", false, this::help), 14);
+    }
+
+    private void backgroundPage() {
+        content.addView(guideRow(GEAR, "手机品牌", backgroundGuide.label, color.blueInk(), this::chooseBackgroundGuide));
+        section(content, "设置方法");
+        content.addView(guideRow(BATTERY, "允许后台耗电", backgroundPowerLabel(),
+                backgroundPowerInk(), () -> open(Page.BACKGROUND_POWER)));
+        String lockStatus = connection.store.recentsLockReviewed(backgroundGuide) ? "已核对" : "查看步骤";
+        margin(content, guideRow(LOCK, "锁定最近任务", lockStatus, color.muted(), () -> open(Page.BACKGROUND_LOCK)), 8);
+        if (!connection.store.backgroundSetupCompleted()) {
+            margin(content, button("我已完成所有设置", true, () -> {
+                connection.store.completeBackgroundSetup();
+                navigateBack();
+            }), 18);
+        }
+    }
+
+    private String backgroundPowerLabel() {
+        return switch (backgroundProtection) {
+            case RESTRICTED -> "Android 限制后台活动";
+            case EXEMPT -> "Android 电池优化已豁免";
+            case SYSTEM_MANAGED -> "由系统设置管理";
+        };
+    }
+
+    private int backgroundPowerInk() {
+        return switch (backgroundProtection) {
+            case RESTRICTED -> color.amberInk();
+            case EXEMPT -> color.greenInk();
+            case SYSTEM_MANAGED -> color.blueInk();
+        };
+    }
+
+    private LinearLayout guideRow(LineIcon.Mark mark, String title, String detail, int ink, Runnable onClick) {
+        LinearLayout row = horizontal();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(70));
+        row.setPadding(dp(14), dp(10), dp(14), dp(10));
+        FrameLayout badge = new FrameLayout(this);
+        badge.setBackground(round(color.blue(), 12));
+        badge.addView(icon(mark, color.blueInk()), frame(22, 22));
+        row.addView(badge, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        space(row, 12);
+        LinearLayout labels = vertical();
+        labels.addView(text(title, 16, color.text(), true));
+        margin(labels, text(detail, 13, ink, false), 2);
+        row.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1));
+        space(row, 6);
+        row.addView(icon(NEXT, color.muted()), new LinearLayout.LayoutParams(dp(18), dp(18)));
+        row.setScreenReaderFocusable(true);
+        interactive(row, color.surface(), 17, onClick);
+        return row;
+    }
+
+    private void backgroundPowerPage() {
+        int background = switch (backgroundProtection) {
+            case RESTRICTED -> color.amber();
+            case EXEMPT -> color.green();
+            case SYSTEM_MANAGED -> color.blue();
+        };
+        int ink = backgroundPowerInk();
+        LinearLayout status = card(background, 15);
+        status.addView(text(backgroundPowerLabel(), 16, ink, true));
+        String detail = backgroundProtection == BackgroundProtection.RESTRICTED
+                ? "打开系统设置，允许 NotifyLink 在后台活动。"
+                : "后台耗电模式以手机系统设置中的显示为准。";
+        margin(status, text(detail, 13, ink, false), 5);
+        content.addView(status);
+
+        LinearLayout instructions = card(color.surface(), 15);
+        instructions.addView(text(backgroundGuide.label, 14, color.muted(), true));
+        TextView path = text(backgroundGuide.powerPath, 14, color.blueInk(), true);
+        path.setBackground(round(color.blue(), 12));
+        path.setPadding(dp(11), dp(9), dp(11), dp(9));
+        margin(instructions, path, 8);
+        margin(instructions, text(backgroundGuide.powerInstruction, 14, color.text(), false), 8);
+        Button settings = switch (backgroundGuide) {
+            case VIVO -> button("打开后台耗电管理", true, this::openBatteryOptimizations);
+            case ANDROID, XIAOMI, OPPO -> button("打开应用设置", true, this::openAppBatterySettings);
+            default -> button("打开手机设置", true, this::openPhoneSettings);
+        };
+        margin(instructions, settings, 12);
+        margin(instructions, text("返回此页时，NotifyLink 会重新读取 Android 的后台限制状态。", 13, color.muted(), false), 8);
+        margin(content, instructions, 10);
+    }
+
+    private void backgroundLockPage() {
+        BackgroundGuide guide = backgroundGuide;
+        LinearLayout tutorial = card(color.surface(), 15);
+        TextView openRecents = text("先打开最近任务", 16, color.text(), true);
+        openRecents.setAccessibilityHeading(true);
+        tutorial.addView(openRecents);
+        margin(tutorial, text("从屏幕底部上滑并停顿，或点系统导航栏的最近任务键，然后找到 NotifyLink。",
+                14, color.muted(), false), 5);
+
+        recentsScreenshotGuide(tutorial, guide);
+        content.addView(tutorial);
+
+        if (!guide.hasVendorLock()) return;
+        CheckBox confirmed = new CheckBox(this);
+        confirmed.setText("已核对最近任务锁");
+        confirmed.setTextColor(color.text());
+        confirmed.setTextSize(14);
+        confirmed.setMinHeight(dp(48));
+        confirmed.setChecked(connection.store.recentsLockReviewed(guide));
+        confirmed.setOnCheckedChangeListener((view, checked) -> connection.store.setRecentsLockReviewed(guide, checked));
+        margin(content, confirmed, 8);
+    }
+
+    private void recentsScreenshotGuide(LinearLayout tutorial, BackgroundGuide guide) {
+        if (guide != BackgroundGuide.VIVO) {
+            margin(tutorial, text("实机截图示例来自 vivo / iQOO", 13, color.muted(), false), 10);
+        }
+        LinearLayout gallery = horizontal();
+        for (VivoRecentsScreenshot.Step step : VivoRecentsScreenshot.Step.values()) {
+            if (gallery.getChildCount() > 0) space(gallery, 8);
+            LinearLayout tile = vertical();
+            var screenshot = new VivoRecentsScreenshot(this, step, true);
+            screenshot.setMaxHeight(dp(235));
+            tile.addView(screenshot, new LinearLayout.LayoutParams(MATCH, WRAP));
+            String caption = (step.ordinal() + 1) + "  " + step.title;
+            TextView label = centeredText(caption, 13, color.text(), true);
+            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            margin(tile, label, 7);
+            tile.setContentDescription(caption + "，点按放大图片");
+            interactive(tile, android.graphics.Color.TRANSPARENT, 8, () -> showVivoRecentsScreenshot(step));
+            gallery.addView(tile, new LinearLayout.LayoutParams(0, WRAP, 1));
+        }
+        margin(tutorial, gallery, 12);
+        String confirmation = switch (guide) {
+            case SAMSUNG -> "菜单里出现「停止保持打开」，表示已设置。";
+            case ANDROID -> "通过卡片上的锁标或菜单状态核对结果。";
+            default -> "卡片旁出现小锁，表示已锁定。";
+        };
+        margin(tutorial, text(guide.lockInstruction + confirmation + "点图片可放大。", 14, color.muted(), false), 9);
+    }
+
+    private void showVivoRecentsScreenshot(VivoRecentsScreenshot.Step step) {
+        LinearLayout preview = vertical();
+        preview.setPadding(dp(16), dp(8), dp(16), 0);
+        var screenshot = new VivoRecentsScreenshot(this, step, false);
+        screenshot.setMaxHeight(dp(getResources().getConfiguration().screenHeightDp * 2 / 3));
+        preview.addView(screenshot, new LinearLayout.LayoutParams(MATCH, WRAP));
+        margin(preview, text(step.instruction, 14, color.text(), false), 9);
+        String title = backgroundGuide == BackgroundGuide.VIVO ? step.title : "vivo / iQOO 示例 · " + step.title;
+        new AlertDialog.Builder(this).setTitle(title).setView(preview).setPositiveButton("关闭", null).show();
+    }
+
+    private void chooseBackgroundGuide() {
+        BackgroundGuide[] guides = BackgroundGuide.values();
+        String[] choices = new String[guides.length + 1];
+        choices[0] = "自动识别（" + detectedGuide.label + "）";
+        String override = connection.store.backgroundGuideOverride();
+        int selected = 0;
+        for (int i = 0; i < guides.length; i++) {
+            choices[i + 1] = guides[i].label;
+            if (guides[i].name().equals(override)) selected = i + 1;
+        }
+        new AlertDialog.Builder(this).setTitle("选择手机品牌")
+                .setSingleChoiceItems(choices, selected, (dialog, which) -> {
+                    backgroundGuide = which == 0 ? detectedGuide : guides[which - 1];
+                    connection.store.setBackgroundGuideOverride(which == 0 ? "" : backgroundGuide.name());
+                    dialog.dismiss();
+                    updateBody(this::backgroundPage);
+                })
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void openBatteryOptimizations() {
+        if (!tryOpenSettings(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) openAppBatterySettings();
+    }
+
+    private void openAppBatterySettings() {
+        Intent appInfo = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", getPackageName(), null));
+        if (!tryOpenSettings(appInfo)) openPhoneSettings();
+    }
+
+    private void openPhoneSettings() {
+        if (!tryOpenSettings(new Intent(Settings.ACTION_SETTINGS))) {
+            Toast.makeText(this, "请手动打开手机设置，搜索 NotifyLink", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private boolean tryOpenSettings(Intent intent) {
+        try {
+            startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+            return false;
+        }
     }
 
     private void setStatusNotification(boolean enabled) {
@@ -1316,18 +1621,22 @@ public final class MainActivity extends Activity {
     }
 
     private Button button(String title, boolean primary, Runnable onClick) {
+        return button(title, primary ? color.primary() : color.blue(), primary ? color.onPrimary() : color.blueInk(), onClick);
+    }
+
+    private Button button(String title, int background, int ink, Runnable onClick) {
         Button button = new Button(this);
         button.setAllCaps(false);
         button.setText(title);
         button.setTextSize(14);
-        button.setTextColor(primary ? color.onPrimary() : color.blueInk());
+        button.setTextColor(ink);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         button.setMinHeight(dp(48));
         button.setMinWidth(0);
         button.setMinimumWidth(0);
         button.setPadding(dp(12), dp(7), dp(12), dp(7));
         button.setStateListAnimator(null);
-        interactive(button, primary ? color.primary() : color.blue(), 20, onClick);
+        interactive(button, background, 20, onClick);
         return button;
     }
 
